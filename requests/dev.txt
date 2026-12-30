@@ -1,0 +1,2 @@
+# Test-build approvals. A commit here publishes to the dev channel.
+# Line 1: run <Figo-dev CI run id>. Then one line per board: <serial> <board> <build>.
