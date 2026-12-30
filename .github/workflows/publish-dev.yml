@@ -1,0 +1,133 @@
+# Publishes test builds to the dev channel, for Nur's own boards.
+#
+# Approval is a commit to requests/dev.txt (Nur, or the PM through the GitHub
+# connection). Its format:
+#   run <Figo-dev CI run id>
+#   <serial> <board> <build>        one line per board, e.g. 26BB AMOLED164 2.0.0-dev61
+#
+# The job takes each board's firmware from that Figo-dev run (read-only token),
+# writes dev/manifest.txt (board serials scrambled), signs it with the dev key
+# (environment "dev") and commits both with the firmware files. Boards install
+# only a list signed with the dev key, and only a file whose size and SHA-256
+# match its line. Nothing else in this repo is run.
+name: Publish dev
+
+on:
+  push:
+    branches: [main]
+    paths: [requests/dev.txt]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-dev
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    # The job's own commit doesn't touch requests/, but never run on it anyway.
+    if: github.actor != 'github-actions[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: dev
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read the request
+        id: req
+        run: |
+          set -eu
+          grep -v '^[[:space:]]*#' requests/dev.txt | sed '/^[[:space:]]*$/d' > "$RUNNER_TEMP/req.txt"
+          run=$(head -n1 "$RUNNER_TEMP/req.txt" | sed -n 's/^run \([0-9]\{6,15\}\)$/\1/p')
+          [ -n "$run" ] || { echo "line 1 must be: run <Figo-dev CI run id>"; exit 1; }
+          tail -n +2 "$RUNNER_TEMP/req.txt" > "$RUNNER_TEMP/boards.txt"
+          [ -s "$RUNNER_TEMP/boards.txt" ] || { echo "no board lines"; exit 1; }
+          while read -r serial board build extra; do
+            echo "$serial" | grep -Eq '^[0-9A-HJKMNP-TV-Z]{4}$' || { echo "bad serial: $serial"; exit 1; }
+            case "$board" in LCD147|AMOLED164) ;; *) echo "bad board: $board"; exit 1;; esac
+            echo "$build" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+-dev[0-9]+$' || { echo "bad build: $build"; exit 1; }
+            [ -z "${extra:-}" ] || { echo "extra words on the line for $serial"; exit 1; }
+          done < "$RUNNER_TEMP/boards.txt"
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
+      - name: Check the run is a passed Figo-dev firmware build
+        env:
+          GH_TOKEN: ${{ secrets.FIGO_DEV_ARTIFACT_TOKEN }}
+          RUN: ${{ steps.req.outputs.run }}
+        run: |
+          set -eu
+          [ -n "$GH_TOKEN" ] || { echo "secret FIGO_DEV_ARTIFACT_TOKEN is missing"; exit 1; }
+          info=$(gh api "repos/NurSharlin/Figo-dev/actions/runs/$RUN" --jq '[.path, .status, .conclusion, .run_number] | @tsv')
+          echo "$info"
+          path=$(echo "$info" | cut -f1); status=$(echo "$info" | cut -f2); concl=$(echo "$info" | cut -f3)
+          [ "$path" = ".github/workflows/build-firmware.yml" ] || { echo "not a firmware build run"; exit 1; }
+          [ "$status" = "completed" ] && [ "$concl" = "success" ] || { echo "that build did not pass"; exit 1; }
+          # Every build on the request must be this run's (devN = its run number).
+          num=$(echo "$info" | cut -f4)
+          while read -r serial board build; do
+            [ "${build##*-dev}" = "$num" ] || { echo "$build is not from run $RUN (dev$num)"; exit 1; }
+          done < "$RUNNER_TEMP/boards.txt"
+
+      - name: Fetch the firmware and write the list
+        env:
+          GH_TOKEN: ${{ secrets.FIGO_DEV_ARTIFACT_TOKEN }}
+          RUN: ${{ steps.req.outputs.run }}
+        run: |
+          set -eu
+          old=$(sed -n 's/^seq \([0-9]\+\)$/\1/p' dev/manifest.txt 2>/dev/null || true)
+          seq=$(( ${old:-0} + 1 ))
+          mkdir -p dev "$RUNNER_TEMP/dl"
+          {
+            echo "figo-updates 1"
+            echo "channel dev"
+            echo "seq $seq"
+          } > "$RUNNER_TEMP/manifest.txt"
+          keep=""
+          while read -r serial board build; do
+            name="Figo-${build%-dev*}-$board-dev${build##*-dev}"
+            rm -rf "$RUNNER_TEMP/dl/$name"
+            gh run download "$RUN" -R NurSharlin/Figo-dev -n "$name" -D "$RUNNER_TEMP/dl/$name"
+            bin="$RUNNER_TEMP/dl/$name/$name.bin"
+            [ -f "$bin" ] || { echo "$name.bin not in run $RUN"; exit 1; }
+            # The image must report the build named on the request line.
+            grep -a -q "$build" "$bin" || { echo "$name.bin does not report $build"; exit 1; }
+            file="dev/$name.bin"
+            cp "$bin" "$file"
+            keep="$keep $file"
+            size=$(stat -c %s "$file")
+            sha=$(sha256sum "$file" | cut -d' ' -f1)
+            id=$(printf 'figo-board:%s' "$serial" | sha256sum | cut -c1-8)
+            echo "build $id $board $build $size $sha $file" >> "$RUNNER_TEMP/manifest.txt"
+          done < "$RUNNER_TEMP/boards.txt"
+          # Only the files the new list names stay in dev/.
+          for f in dev/*.bin; do
+            [ -e "$f" ] || continue
+            case " $keep " in *" $f "*) ;; *) git rm -q "$f" || rm -f "$f";; esac
+          done
+          cp "$RUNNER_TEMP/manifest.txt" dev/manifest.txt
+          cat dev/manifest.txt
+
+      - name: Sign the list with the dev key
+        env:
+          KEY: ${{ secrets.FIGO_UPDATE_DEV_KEY }}
+        run: |
+          set -eu
+          [ -n "$KEY" ] || { echo "secret FIGO_UPDATE_DEV_KEY is missing in environment dev"; exit 1; }
+          umask 077
+          printf '%s\n' "$KEY" > "$RUNNER_TEMP/dev.key"
+          openssl dgst -sha256 -sign "$RUNNER_TEMP/dev.key" -out dev/manifest.sig dev/manifest.txt
+          openssl ec -in "$RUNNER_TEMP/dev.key" -pubout -out "$RUNNER_TEMP/dev.pub" 2>/dev/null
+          rm -f "$RUNNER_TEMP/dev.key"
+          openssl dgst -sha256 -verify "$RUNNER_TEMP/dev.pub" -signature dev/manifest.sig dev/manifest.txt
+          echo "public key that signed it (must match Figo/UpdateKeys.h):"
+          cat "$RUNNER_TEMP/dev.pub"
+
+      - name: Commit
+        run: |
+          set -eu
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add dev
+          git commit -q -m "Publish dev list $(sed -n 's/^seq //p' dev/manifest.txt) from Figo-dev run ${{ steps.req.outputs.run }}"
+          git push origin HEAD:main
